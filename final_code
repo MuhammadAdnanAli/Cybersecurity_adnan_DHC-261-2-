@@ -1,0 +1,142 @@
+require('dotenv').config({ path: __dirname + '/.env' });
+const express = require('express');
+const rateLimit = require('express-rate-limit');
+const cors = require('cors');
+const cookieParser = require('cookie-parser');
+const csrf = require('csurf');
+const helmet = require('helmet');
+const fs = require('fs');
+const path = require('path');
+
+const app = express();
+app.use(express.json());
+app.use(cookieParser());
+
+// -------------------------------------------------
+// Step 1: Security Headers & CSP (helmet)
+// -------------------------------------------------
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'"],
+      objectSrc: ["'none'"],
+      upgradeInsecureRequests: [],
+    },
+  },
+  hsts: {
+    maxAge: 31536000, // 1 year
+    includeSubDomains: true,
+    preload: true,
+  },
+}));
+
+// -------------------------------------------------
+// Step 2: Rate Limiting
+// -------------------------------------------------
+const limiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 10,
+  message: "Too many requests from this IP, please try again later."
+});
+app.use(limiter);
+
+// -------------------------------------------------
+// Step 3: CORS Configuration
+// -------------------------------------------------
+app.use(cors({
+  origin: ['http://localhost:3000'], // only allow Juice Shop frontend
+  methods: ['GET','POST'],
+  credentials: true
+}));
+
+// -------------------------------------------------
+// Step 4: API Key Authentication
+// -------------------------------------------------
+const API_KEY = process.env.API_KEY || "mysecretapikey";
+
+const authMiddleware = (req, res, next) => {
+  const apiKey = req.header('x-api-key');
+  if (!apiKey || apiKey !== API_KEY) {
+    logIntrusion(req, "Invalid or missing API key"); // intrusion detection log
+    return res.status(401).json({ message: "Unauthorized" });
+  }
+  next();
+};
+
+// -------------------------------------------------
+// Step 5: CSRF Protection
+// -------------------------------------------------
+const csrfProtection = csrf({ cookie: true });
+app.use(['/rest/*'], csrfProtection);
+
+app.use((req, res, next) => {
+  if (req.csrfToken) {
+    res.cookie('XSRF-TOKEN', req.csrfToken());
+  }
+  next();
+});
+
+// -------------------------------------------------
+// Step 6: Intrusion Detection & Monitoring (basic)
+// -------------------------------------------------
+// Log intrusion attempts (like Fail2Ban / OSSEC would monitor logs)
+const intrusionLog = path.join(__dirname, "intrusion.log");
+
+function logIntrusion(req, reason) {
+  const logEntry = `[${new Date().toISOString()}] IP: ${req.ip} - ${reason}\n`;
+  fs.appendFileSync(intrusionLog, logEntry);
+  console.warn("Intrusion attempt detected:", reason);
+}
+
+// Example: monitor repeated failed logins
+let failedLogins = {};
+
+app.post('/login', (req, res) => {
+  const { username, password } = req.body;
+
+  // Fake login validation
+  if (username !== "admin" || password !== "StrongPassword123") {
+    failedLogins[req.ip] = (failedLogins[req.ip] || 0) + 1;
+    logIntrusion(req, `Failed login attempt (${failedLogins[req.ip]})`);
+
+    if (failedLogins[req.ip] >= 5) {
+      return res.status(429).json({ message: "Too many failed attempts, account temporarily locked." });
+    }
+
+    return res.status(401).json({ message: "Invalid credentials" });
+  }
+
+  // Reset failed login counter
+  failedLogins[req.ip] = 0;
+  res.json({ status: "success", message: "Login successful" });
+});
+
+// -------------------------------------------------
+// Example Protected Routes
+// -------------------------------------------------
+app.post('/rest/products/add', authMiddleware, (req, res) => {
+  res.json({ status: "success", message: "Product added (CSRF protected)" });
+});
+
+app.get('/rest/products/search', async (req, res) => {
+  const q = req.query.q;
+  try {
+    const products = await db.query(
+      "SELECT * FROM Products WHERE name = ?",
+      {
+        replacements: [q],
+        type: db.QueryTypes.SELECT
+      }
+    );
+    res.json({ status: "success", data: products });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// -------------------------------------------------
+// Start Server
+// -------------------------------------------------
+const PORT = 3000;
+app.listen(PORT, () => console.log(`Secure Juice Shop running on port ${PORT}`));
